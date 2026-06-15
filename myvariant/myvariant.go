@@ -1,38 +1,110 @@
 // Package myvariant is the library behind the myvariant command line:
-// the HTTP client, request shaping, and the typed data models for myvariant.
+// the HTTP client, request shaping, and the typed data models for MyVariant.info.
 //
 // The Client here is the spine every command shares. It sets a real
 // User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// transient failures (429 and 5xx) that any public API throws under load.
 package myvariant
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
+	"net/url"
 	"strings"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to myvariant. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "myvariant/dev (+https://github.com/tamnd/myvariant-cli)"
+// DefaultUserAgent identifies the client to MyVariant.info.
+const DefaultUserAgent = "myvariant-cli/0.1.0 (+https://github.com/tamnd/myvariant-cli)"
 
 // Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at myvariant.com; change it once you
-// know the real endpoints you want to read.
-const Host = "myvariant.com"
+// domain.go claims.
+const Host = "myvariant.info"
 
-// BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
+// baseURL is the root every request is built from.
+const baseURL = "https://myvariant.info/v1"
 
-// Client talks to myvariant over HTTP.
+// defaultFields is the set of fields requested for every variant query.
+const defaultFields = "dbsnp.rsid,clinvar.variant_id,clinvar.rcv.clinical_significance,cadd.phred,gnomad_exome.af.af,dbnsfp.genename"
+
+// --- wire types ---
+
+type wireVariant struct {
+	ID    string  `json:"_id"`
+	Score float64 `json:"_score"`
+	DBSnp *struct {
+		Rsid string `json:"rsid"`
+	} `json:"dbsnp"`
+	ClinVar *struct {
+		VariantID int `json:"variant_id"`
+		RCV       *struct {
+			ClinSig string `json:"clinical_significance"`
+		} `json:"rcv"`
+	} `json:"clinvar"`
+	CADD *struct {
+		Phred float64 `json:"phred"`
+	} `json:"cadd"`
+	GnomadExome *struct {
+		AF struct {
+			AF float64 `json:"af"`
+		} `json:"af"`
+	} `json:"gnomad_exome"`
+	DbNSFP *struct {
+		GeneName string `json:"genename"`
+	} `json:"dbnsfp"`
+}
+
+type wireSearchResp struct {
+	Total int           `json:"total"`
+	Hits  []wireVariant `json:"hits"`
+}
+
+// --- public types ---
+
+// Variant is a single annotated genetic variant from MyVariant.info.
+type Variant struct {
+	ID        string  `json:"id"                             kit:"id"`
+	RsID      string  `json:"rsid,omitempty"`
+	ClinSig   string  `json:"clinical_significance,omitempty"`
+	CADD      float64 `json:"cadd_phred,omitempty"`
+	GnomadAF  float64 `json:"gnomad_af,omitempty"`
+	Gene      string  `json:"gene,omitempty"`
+	ClinVarID int     `json:"clinvar_id,omitempty"`
+}
+
+func wireToVariant(w wireVariant) *Variant {
+	v := &Variant{ID: w.ID}
+	if w.DBSnp != nil {
+		v.RsID = w.DBSnp.Rsid
+	}
+	if w.CADD != nil {
+		v.CADD = w.CADD.Phred
+	}
+	if w.GnomadExome != nil {
+		v.GnomadAF = w.GnomadExome.AF.AF
+	}
+	if w.DbNSFP != nil {
+		v.Gene = w.DbNSFP.GeneName
+	}
+	if w.ClinVar != nil {
+		v.ClinVarID = w.ClinVar.VariantID
+		if w.ClinVar.RCV != nil {
+			v.ClinSig = w.ClinVar.RCV.ClinSig
+		}
+	}
+	return v
+}
+
+// --- client ---
+
+// Client talks to MyVariant.info over HTTP.
 type Client struct {
 	HTTP      *http.Client
 	UserAgent string
+	BaseURL   string
 	// Rate is the minimum gap between requests. Zero means no pacing.
 	Rate    time.Duration
 	Retries int
@@ -40,31 +112,87 @@ type Client struct {
 	last time.Time
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
+// NewClient returns a Client with sensible defaults: a 30s timeout, a 300ms
+// minimum gap between requests, and 3 retries on transient errors.
 func NewClient() *Client {
 	return &Client{
 		HTTP:      &http.Client{Timeout: 30 * time.Second},
 		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+		BaseURL:   baseURL,
+		Rate:      300 * time.Millisecond,
+		Retries:   3,
 	}
 }
 
+// SearchVariants searches for variants matching query.
+// Returns the matching variants, the total count, and any error.
+func (c *Client) SearchVariants(ctx context.Context, query string, limit int, assembly string) ([]*Variant, int, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	params := url.Values{}
+	params.Set("q", query)
+	params.Set("size", fmt.Sprintf("%d", limit))
+	params.Set("fields", defaultFields)
+	if assembly != "" {
+		params.Set("assembly", assembly)
+	}
+	rawURL := c.BaseURL + "/query?" + params.Encode()
+
+	var resp wireSearchResp
+	if err := c.getJSON(ctx, rawURL, &resp); err != nil {
+		return nil, 0, err
+	}
+	out := make([]*Variant, 0, len(resp.Hits))
+	for _, h := range resp.Hits {
+		out = append(out, wireToVariant(h))
+	}
+	return out, resp.Total, nil
+}
+
+// GetVariant fetches a single variant by HGVS id or rsID.
+func (c *Client) GetVariant(ctx context.Context, variantID string, assembly string) (*Variant, error) {
+	params := url.Values{}
+	params.Set("fields", defaultFields)
+	if assembly != "" {
+		params.Set("assembly", assembly)
+	}
+	// URL-encode the variant ID (HGVS strings contain >, which must be encoded)
+	rawURL := c.BaseURL + "/variant/" + url.PathEscape(variantID) + "?" + params.Encode()
+
+	var w wireVariant
+	if err := c.getJSON(ctx, rawURL, &w); err != nil {
+		return nil, err
+	}
+	return wireToVariant(w), nil
+}
+
+// getJSON fetches rawURL and decodes the JSON body into out.
+func (c *Client) getJSON(ctx context.Context, rawURL string, out any) error {
+	body, err := c.Get(ctx, rawURL)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, out)
+}
+
 // Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+// to the client's settings.
+func (c *Client) Get(ctx context.Context, rawURL string) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= c.Retries; attempt++ {
 		if attempt > 0 {
+			d := time.Duration(attempt) * 500 * time.Millisecond
+			if d > 5*time.Second {
+				d = 5 * time.Second
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(backoff(attempt)):
+			case <-time.After(d):
 			}
 		}
-		body, retry, err := c.do(ctx, url)
+		body, retry, err := c.do(ctx, rawURL)
 		if err == nil {
 			return body, nil
 		}
@@ -73,16 +201,17 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("get %s: %w", url, lastErr)
+	return nil, fmt.Errorf("get %s: %w", rawURL, lastErr)
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) do(ctx context.Context, rawURL string) (body []byte, retry bool, err error) {
 	c.pace()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, false, err
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -115,86 +244,11 @@ func (c *Client) pace() {
 	c.last = time.Now()
 }
 
-func backoff(attempt int) time.Duration {
-	d := time.Duration(attempt) * 500 * time.Millisecond
-	if d > 5*time.Second {
-		d = 5 * time.Second
+// normalizeRsID ensures the string has the "rs" prefix.
+func normalizeRsID(rsid string) string {
+	rsid = strings.TrimSpace(rsid)
+	if !strings.HasPrefix(rsid, "rs") {
+		return "rs" + rsid
 	}
-	return d
-}
-
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on myvariant.com. It is a stand-in for the typed records you
-// will model from the real myvariant endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `myvariant cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
-}
-
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
-	if err != nil {
-		return nil, err
-	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
-}
-
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
-	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
-}
-
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
-	}
-	return s
+	return rsid
 }
